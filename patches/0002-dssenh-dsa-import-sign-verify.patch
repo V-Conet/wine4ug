@@ -1,0 +1,346 @@
+diff --git a/dlls/dssenh/dssenh.spec b/dlls/dssenh/dssenh.spec
+index fb83aed8be6..67fd6b322f8 100644
+--- a/dlls/dssenh/dssenh.spec
++++ b/dlls/dssenh/dssenh.spec
+@@ -11,7 +11,7 @@
+ @ stdcall CPGenKey(ptr long long ptr)
+ @ stdcall CPGenRandom(ptr long ptr)
+ @ stdcall CPGetHashParam(ptr ptr long ptr ptr long)
+-@ stub CPGetKeyParam
++@ stdcall CPGetKeyParam(ptr ptr long ptr ptr long)
+ @ stdcall CPGetProvParam(ptr long ptr ptr long)
+ @ stdcall CPGetUserKey(ptr long ptr)
+ @ stdcall CPHashData(ptr ptr ptr long long)
+diff --git a/dlls/dssenh/main.c b/dlls/dssenh/main.c
+index 5634168d395..aebfcef2a2c 100644
+--- a/dlls/dssenh/main.c
++++ b/dlls/dssenh/main.c
+@@ -234,65 +234,146 @@ static void destroy_key( struct key *key )
+     free( key );
+ }
+ 
++static void reverse_copy( BYTE *dst, const BYTE *src, SIZE_T size )
++{
++    SIZE_T i;
++    for (i = 0; i < size; i++) dst[i] = src[size - 1 - i];
++}
++
+ static struct key *import_key( ALG_ID algid, const BYTE *input, DWORD input_len, DWORD flags )
+ {
+     const BLOBHEADER *hdr = (const BLOBHEADER *)input;
+     const DSSPUBKEY *dsskey = (const DSSPUBKEY *)(hdr + 1);
+     UINT32 priv_size = 0, pub_size = 0, set_flags = SYMCRYPT_FLAG_KEY_NO_FIPS | SYMCRYPT_FLAG_DLKEY_DSA;
+     const UCHAR *prime_p, *prime_q, *generator, *pub = NULL, *priv = NULL, *seed, *count;
+-    ULONG size, key_size;
+-    struct key *key;
++    BYTE *p = NULL, *q = NULL, *g = NULL, *pub_buf = NULL, *priv_buf = NULL;
++    BOOL big_endian = FALSE;
++    ULONG size, key_size, q_size, seed_size, counter = 1;
++    struct key *key = NULL;
+ 
+-    if (input_len < sizeof(*hdr)) return NULL;
++    if (input_len < sizeof(*hdr) + sizeof(*dsskey)) return NULL;
+     if (hdr->bType != PRIVATEKEYBLOB && hdr->bType != PUBLICKEYBLOB) return NULL;
+-    if (hdr->bVersion != 2 || (hdr->aiKeyAlg != CALG_DSS_SIGN && hdr->aiKeyAlg != CALG_DH_SF)) return NULL;
+-
+-    size = sizeof(*hdr) + sizeof(*dsskey);
+-    if (input_len < size || dsskey->bitlen & 0xf) return NULL;
++    if (hdr->aiKeyAlg != CALG_DSS_SIGN && hdr->aiKeyAlg != CALG_DH_SF) return NULL;
++    if (dsskey->bitlen & 0xf) return NULL;
+ 
+     key_size = dsskey->bitlen / 8;
+-    size += key_size * 2 /* p and g */+ 20 /* q */ + 4 /* count */ + 20 /* seed */;
+-    size += (hdr->bType == PRIVATEKEYBLOB ? 20 /* x */ : key_size /* y */);
+-    if (input_len != size) return NULL;
+ 
+-    if (!(key = create_key( algid, dsskey->bitlen, flags ))) return NULL;
++    if (hdr->bVersion == 2)
++    {
++        /* CNG style blob: little endian, 20 byte Q, followed by counter and seed */
++        q_size = 20;
++        seed_size = 20;
++        size = sizeof(*hdr) + sizeof(*dsskey);
++        size += key_size * 2 /* p and g */ + q_size + 4 /* count */ + seed_size;
++        size += (hdr->bType == PRIVATEKEYBLOB ? q_size /* x */ : key_size /* y */);
++        if (input_len != size) return NULL;
++
++        prime_p = (const UCHAR *)(dsskey + 1);
++        prime_q = prime_p + key_size;
++        generator = prime_q + q_size;
++        count = generator + key_size + (hdr->bType == PRIVATEKEYBLOB ? q_size : key_size);
++        seed = count + 4;
++        counter = *(const UINT32 *)count;
++    }
++    else if (hdr->bVersion == 3 && dsskey->magic == ('D' | ('S' << 8) | ('S' << 16) | ('4' << 24)))
++    {
++        /* FIPS 186-3 style blob as produced by the .NET framework: qbits, hash algorithm,
++         * seed bits, counter, seed, then big endian P, Q, G, Y and (for private keys) X */
++        const UCHAR *extra = (const UCHAR *)(dsskey + 1);
++        UINT32 qbits = *(const UINT32 *)(extra + 0);
++        UINT32 seedbits = *(const UINT32 *)(extra + 8);
++
++        if (extra[4] || (qbits & 7) || (seedbits & 7)) return NULL;
++        q_size = qbits / 8;
++        seed_size = seedbits / 8;
++        if (!q_size || q_size > key_size || seed_size > 64 || input_len < sizeof(*hdr) + sizeof(*dsskey) + 16)
++            return NULL;
++
++        counter = *(const UINT32 *)(extra + 12);
++        seed = extra + 16;
++        prime_p = seed + seed_size;
++        prime_q = prime_p + key_size;
++        generator = prime_q + q_size;
++        size = (generator + key_size) - input;
++        size += (hdr->bType == PRIVATEKEYBLOB ? key_size + q_size : key_size);
++        if (input_len != size) return NULL;
++
++        big_endian = TRUE;
++    }
++    else return NULL;
++
++    if (!(p = malloc( key_size )) || !(q = malloc( q_size )) || !(g = malloc( key_size )))
++        goto done;
++
++    if (big_endian)
++    {
++        reverse_copy( p, prime_p, key_size );
++        reverse_copy( q, prime_q, q_size );
++        reverse_copy( g, generator, key_size );
++        prime_p = p;
++        prime_q = q;
++        generator = g;
++    }
++
++    if (!(key = create_key( algid, dsskey->bitlen, flags ))) goto done;
+     if (!(key->group = SymCryptDlgroupAllocate( dsskey->bitlen, 0 )) ||
+         !(key->handle = SymCryptDlkeyAllocate( key->group )))
+     {
+         destroy_key( key );
+-        return NULL;
++        key = NULL;
++        goto done;
+     }
+ 
+-    prime_p = (const UCHAR *)(dsskey + 1);
+-    prime_q = prime_p + key_size;
+-    generator = prime_q + 20;
+-    count = generator + key_size + (hdr->bType == PRIVATEKEYBLOB ? 20 : key_size);
+-    seed = count + 4;
+-
+-    if (SymCryptDlgroupSetValue( prime_p, key_size, prime_q, 20, generator, key_size, SYMCRYPT_NUMBER_FORMAT_LSB_FIRST,
+-                                 NULL, seed, 20, *(UINT32 *)count, SYMCRYPT_DLGROUP_FIPS_NONE, key->group ))
++    if (SymCryptDlgroupSetValue( prime_p, key_size, prime_q, q_size, generator, key_size,
++                                 SYMCRYPT_NUMBER_FORMAT_LSB_FIRST, NULL, seed, seed_size, counter,
++                                 SYMCRYPT_DLGROUP_FIPS_NONE, key->group ))
+     {
+         destroy_key( key );
+-        return NULL;
++        key = NULL;
++        goto done;
+     }
+ 
+     if (hdr->bType == PRIVATEKEYBLOB)
+     {
+-        priv = generator + key_size;
+-        priv_size = 20;
++        if (big_endian)
++        {
++            /* the public value is stored before the private one */
++            if (!(pub_buf = malloc( key_size ))) { destroy_key( key ); key = NULL; goto done; }
++            reverse_copy( pub_buf, generator + key_size, key_size );
++            pub = pub_buf;
++            pub_size = key_size;
++            if (!(priv_buf = malloc( q_size ))) { destroy_key( key ); key = NULL; goto done; }
++            reverse_copy( priv_buf, generator + key_size + key_size, q_size );
++            priv = priv_buf;
++        }
++        else priv = generator + key_size;
++        priv_size = q_size;
+     }
+     else
+     {
+-        pub = generator + key_size;
++        if (big_endian)
++        {
++            if (!(pub_buf = malloc( key_size ))) { destroy_key( key ); key = NULL; goto done; }
++            reverse_copy( pub_buf, generator + key_size, key_size );
++            pub = pub_buf;
++        }
++        else pub = generator + key_size;
+         pub_size = key_size;
+     }
+ 
+-    if (SymCryptDlkeySetValue( priv, priv_size, pub, pub_size, SYMCRYPT_NUMBER_FORMAT_LSB_FIRST, set_flags, key->handle ))
++    if (SymCryptDlkeySetValue( priv, priv_size, pub, pub_size, SYMCRYPT_NUMBER_FORMAT_LSB_FIRST,
++                               set_flags, key->handle ))
+     {
+         destroy_key( key );
+-        return NULL;
++        key = NULL;
+     }
+ 
++done:
++    free( p );
++    free( q );
++    free( g );
++    free( pub_buf );
++    free( priv_buf );
+     return key;
+ }
+ 
+@@ -821,9 +902,24 @@ BOOL WINAPI CPImportKey( HCRYPTPROV hprov, const BYTE *data, DWORD len, HCRYPTKE
+         return FALSE;
+     }
+ 
++    if (getenv( "DSSENH_DUMP" )) /* debug helper: dump incoming key blobs */
++    {
++        char path[MAX_PATH];
++        HANDLE file;
++        DWORD written;
++        snprintf( path, sizeof(path), "C:\\dssenh_dump_%u_%lu.bin", hdr->bType, len );
++        file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
++        if (file != INVALID_HANDLE_VALUE)
++        {
++            WriteFile( file, data, len, &written, NULL );
++            CloseHandle( file );
++        }
++    }
++
+     switch (hdr->bVersion)
+     {
+     case 2:
++    case 3: /* FIPS 186-3 style blobs, as produced by the .NET framework */
+         ret = import_key_dss2( container, hdr->aiKeyAlg, data, len, flags, ret_key );
+         break;
+ 
+@@ -911,11 +1007,127 @@ BOOL WINAPI CPGetUserKey( HCRYPTPROV hprov, DWORD keyspec, HCRYPTKEY *ret_key )
+     return ret;
+ }
+ 
++BOOL WINAPI CPGetKeyParam( HCRYPTPROV hprov, HCRYPTKEY hkey, DWORD param, BYTE *data, DWORD *len,
++                           DWORD flags )
++{
++    struct container *container = (struct container *)hprov;
++    struct key *key = (struct key *)hkey;
++    DWORD value;
++
++    TRACE( "%IX, %IX, %lu, %p, %p, %08lx\n", hprov, hkey, param, data, len, flags );
++
++    if (!container || container->magic != MAGIC_CONTAINER)
++    {
++        SetLastError( NTE_BAD_UID );
++        return FALSE;
++    }
++    if (!key || key->magic != MAGIC_KEY)
++    {
++        SetLastError( NTE_BAD_KEY );
++        return FALSE;
++    }
++    if (flags)
++    {
++        SetLastError( NTE_BAD_FLAGS );
++        return FALSE;
++    }
++
++    switch (param)
++    {
++    case KP_KEYLEN:
++        value = key->bitlen;
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_ALGID:
++        value = key->algid;
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_PERMISSIONS:
++        value = CRYPT_READ | CRYPT_WRITE | CRYPT_EXPORT;
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_BLOCKLEN:
++        value = 0; /* not a block cipher */
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_SALT:
++    case KP_SALT_EX:
++    case KP_PADDING:
++    case KP_MODE:
++    case KP_MODE_BITS:
++    case KP_EFFECTIVE_KEYLEN:
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++
++    case KP_CERTIFICATE:
++        SetLastError( NTE_NO_KEY );
++        return FALSE;
++
++    default:
++        FIXME( "unhandled param %lu\n", param );
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++    }
++}
++
+ BOOL WINAPI CPSetKeyParam( HCRYPTPROV hprov, HCRYPTKEY hkey, DWORD param, BYTE *data, DWORD flags )
+ {
+-    FIXME( "%IX, %IX, %lu, %p, %08lx\n", hprov, hkey, param, data, flags );
+-    SetLastError( ERROR_INVALID_PARAMETER );
+-    return FALSE;
++    struct container *container = (struct container *)hprov;
++    struct key *key = (struct key *)hkey;
++    DWORD value;
++
++    TRACE( "%IX, %IX, %lu, %p, %08lx\n", hprov, hkey, param, data, flags );
++
++    if (!container || container->magic != MAGIC_CONTAINER)
++    {
++        SetLastError( NTE_BAD_UID );
++        return FALSE;
++    }
++    if (!key || key->magic != MAGIC_KEY)
++    {
++        SetLastError( NTE_BAD_KEY );
++        return FALSE;
++    }
++    if (flags)
++    {
++        SetLastError( NTE_BAD_FLAGS );
++        return FALSE;
++    }
++    if (!data)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    value = *(const DWORD *)data;
++
++    switch (param)
++    {
++    case KP_KEYLEN:
++        if (value != key->bitlen)
++        {
++            SetLastError( NTE_BAD_KEY_STATE );
++            return FALSE;
++        }
++        return TRUE;
++
++    case KP_PERMISSIONS:
++        /* DSA keys are always usable for signing, nothing to enforce here */
++        return TRUE;
++
++    case KP_SALT:
++    case KP_SALT_EX:
++    case KP_PADDING:
++    case KP_MODE:
++    case KP_MODE_BITS:
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++
++    default:
++        FIXME( "unhandled param %lu\n", param );
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++    }
+ }
+ 
+ BOOL WINAPI CPGenRandom( HCRYPTPROV hprov, DWORD len, BYTE *buffer )
