@@ -70,3 +70,15 @@ WINEPREFIX=/path/to/prefix wine 'D:\Program Files\Siemens\NX2312\NXBIN\ugraf.exe
 ### Built Wine (this repo)
 
 Same as above, but no need to copy DLLs or set DLL overrides.
+
+## Disclaimer
+
+This project is not affiliated with Siemens or its affiliates. It does not include or provide the UG/NX installer, license files, or any circumvention material. You must obtain and install UG/NX and its licenses legally, and comply with their license terms.
+
+All patches, scripts, and build artifacts are provided "as is", without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, and non-infringement. Use them at your own risk. The authors are not liable for any data loss, system damage, licensing issues, or other damages arising from the use, inability to use, or misuse of this project.
+
+This project modifies Wine's behavior and is not part of the official Wine project. All trademarks belong to their respective owners. It has been tested only with specific Wine and NX 2312 versions and is not guaranteed to work in other versions, environments, or configurations.
+
+## License
+
+MIT
